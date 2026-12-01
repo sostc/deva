@@ -1097,32 +1097,40 @@ def execute() -> dict:
 
             # ❗任务名带版本号，不是洁癖：func_code 是**存在 NB 里**的，改源码
             # 对已存在的任务毫无影响（下面 `if not existing` 直接跳过）。
-            # v1 那段用了 nest_asyncio，每次执行都抛 Event loop is closed，
-            # 而且这个失败只在 console 日志的 traceback 里看得见。
+            # v1 用了 nest_asyncio（必然 Event loop is closed）；v2 改用
+            # run_coroutine_sync 但漏了 import，重新注册时会 NameError。
             # 换名是唯一可靠的上线方式；旧任务只停不删，留作痕迹。
-            TASK_NAME = "merrill_clock_update_v2"
-            legacy = task_mgr.get_by_name("merrill_clock_update")
-            if legacy is not None and getattr(legacy, "is_running", False):
-                try:
-                    task_mgr.stop(legacy.id)
-                    log.info("[AppContainer] 已停用旧版美林任务 merrill_clock_update（func_code 含 nest_asyncio，必然失败）")
-                except Exception as e:
-                    log.warning(f"[AppContainer] 停用旧版美林任务失败: {e}")
+            TASK_NAME = "merrill_clock_update_v3"
+            for legacy_name in ("merrill_clock_update", "merrill_clock_update_v2"):
+                legacy = task_mgr.get_by_name(legacy_name)
+                if legacy is not None and getattr(legacy, "is_running", False):
+                    try:
+                        task_mgr.stop(legacy.id)
+                        log.info(
+                            f"[AppContainer] 已停用旧版美林任务 {legacy_name}"
+                            "（v1 含 nest_asyncio / v2 漏 import run_coroutine_sync）"
+                        )
+                    except Exception as e:
+                        log.warning(f"[AppContainer] 停用旧版美林任务 {legacy_name} 失败: {e}")
 
             existing = task_mgr.get_by_name(TASK_NAME)
             if not existing:
                 import hashlib
-                task_id = hashlib.md5("merrill_clock_update_2026_v2".encode()).hexdigest()[:12]
+                task_id = hashlib.md5("merrill_clock_update_2026_v3".encode()).hexdigest()[:12]
                 
                 func_code = '''
 import logging
 import asyncio
 import os
+# ❗必须显式 import：func_code 的 exec 命名空间只注入 pd/np/json/SR/NB 等，
+# 不含这个 helper。漏了它，源码看起来没问题，重新注册任务的机器上首次执行
+# 就 NameError（而 NB 里的旧任务照常跑，掩盖得更深）。
+from deva.naja.infra.runtime.async_runner import run_coroutine_sync
 log = logging.getLogger(__name__)
 
 
 def _run_coro(coro):
-    """在**本线程新建**的 loop 上跑协程。
+    """在统一事件循环运行器上跑协程。
 
     ❗不要用 asyncio.run()：nest_asyncio.apply() 会把 asyncio.run 换成
     nest_asyncio.run，后者取的是**本线程的默认 loop**。调度线程里那个 loop
@@ -1130,7 +1138,8 @@ def _run_coro(coro):
     RuntimeError: Event loop is closed —— 这就是经济周期停在 4 天前的根因。
 
     也不要再 apply() nest_asyncio：它只会把这个问题重新引进来。
-    new_event_loop() 不动默认 loop，跑完就关，互不干扰。
+    也不要自己 asyncio.new_event_loop()：裸 loop 自带独立 executor，
+    是线程缓慢累积的已知来源。统一交给 run_coroutine_sync。
     """
     try:
         asyncio.get_running_loop()

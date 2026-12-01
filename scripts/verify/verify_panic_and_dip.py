@@ -172,7 +172,15 @@ def _merrill_func_code() -> str:
 
 
 def check_merrill_loop() -> list:
-    """func_code 不许再用 nest_asyncio / asyncio.run。"""
+    """func_code 的事件循环纪律。
+
+    ❗2026-11-30 修正口径：原来的正向断言是「必须出现 ``new_event_loop``」，
+    那对应的是「自己在本线程搓一个临时 loop」的旧写法。现在统一改走
+    ``deva.naja.infra.runtime.async_runner.run_coroutine_sync`` ——
+    裸 ``asyncio.new_event_loop()`` 自带独立 executor，正是线程泄漏的来源之一，
+    现在是**禁止项**而不是**必需项**。守卫要守的是「交给统一运行器」，
+    不是「一定有某个具体 API 名」。
+    """
     failures = []
     raw = _merrill_func_code()
     if not raw:
@@ -185,13 +193,39 @@ def check_merrill_loop() -> list:
             "在调度线程里取到已关闭的默认 loop → Event loop is closed"
         )
     if re.search(r"asyncio\.run\(", code):
-        failures.append("美林任务仍用 asyncio.run()，应改为 new_event_loop()")
-    if "new_event_loop" not in code:
-        failures.append("美林任务没有 new_event_loop —— 没有真正换掉事件循环")
-    if "merrill_clock_update_v2" not in _text(CONTAINER):
+        failures.append("美林任务仍用 asyncio.run()，应改为交给 run_coroutine_sync")
+    if not re.search(r"run_coroutine_sync\(", code):
+        failures.append(
+            "美林任务没有走 run_coroutine_sync —— 没有把协程交给统一事件循环运行器"
+        )
+    # ❗必须自己 import：func_code 的 exec 命名空间只注入 pd/np/json/SR/NB 等，
+    # 没有这个 helper。缺 import 时源码看着对，重新注册任务的机器上首次执行
+    # 直接 NameError，而 NB 里存着的旧任务还会继续正常工作 —— 最难发现的那种。
+    if not re.search(
+        r"from\s+deva\.naja\.infra\.runtime\.async_runner\s+import\s+"
+        r"[^\n]*run_coroutine_sync",
+        code,
+    ):
+        failures.append(
+            "func_code 用了 run_coroutine_sync 却没有 import 它 —— "
+            "exec 命名空间不注入该名字，重新注册任务后首次执行会 NameError"
+        )
+    if re.search(r"asyncio\.new_event_loop\(", code):
+        failures.append(
+            "美林任务自己搓了 asyncio.new_event_loop() —— 裸 loop 自带独立 "
+            "executor（线程泄漏来源），应交给 run_coroutine_sync"
+        )
+    if "merrill_clock_update_v3" not in _text(CONTAINER):
         failures.append(
             "任务名没有版本号：func_code 存在 NB 里，改源码不会更新已存在的任务，"
             "旧任务会继续用坏代码跑"
+        )
+    if not re.search(
+        r"for\s+legacy_name\s+in\s*\([^)]*merrill_clock_update[^)]*\)",
+        _text(CONTAINER),
+    ):
+        failures.append(
+            "没有停用旧版美林任务：换名上线后旧任务仍在跑，会重复算周期"
         )
     if "use_mock" not in code:
         failures.append("没有标记 mock 数据 —— 用假数据算出的周期会被当成真信号")
