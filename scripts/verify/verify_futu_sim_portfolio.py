@@ -263,6 +263,66 @@ def behaviour_checks() -> list:
     if not (pf3.last_error and "可卖" in pf3.last_error):
         failures.append(f"拒绝原因必须说明是可卖份额为 0: {pf3.last_error!r}")
 
+    # ⑤b 卖腿必须按**份额**确认：报了单但份额没减 → pending，不能算成功
+    #     （只判断「持仓还在不在」会把没成交的卖出当成卖成了，
+    #      接着建回购义务，买回后份额凭空多出一个 qty）
+    pf5 = mod.FutuSimPortfolio("CN")
+    pf5._fetch_rows = lambda: [
+        {"code": "SH.588200", "stock_name": "科创50ETF", "qty": 1000.0,
+         "can_sell_qty": 1000.0, "cost_price": 0.79, "nominal_price": 0.79,
+         "currency": "CNH", "position_id": "PA"},
+    ]
+    pf5._backend = _FakeBackend()  # 报单成功，但持仓行不变（撮合延迟）
+    pf5.invalidate()
+    out5 = pf5.reduce_position("PA", 300.0, 0.79)
+    if pf5._last_reduce_status != "pending":
+        failures.append(
+            f"报了卖单但份额未减，状态应为 pending，实为 {pf5._last_reduce_status!r}"
+        )
+    if out5 is not None:
+        failures.append("份额未确认时 reduce_position 不应返回持仓（上层会当成卖成了）")
+
+    # ⑤c 份额确实减了 → confirmed，返回减仓后持仓
+    state5 = {"qty": 1000.0}
+
+    class _SellBackend(_FakeBackend):
+        def submit(self, **kw):
+            state5["qty"] -= float(kw.get("quantity") or 0.0)
+            return super().submit(**kw)
+
+    pf6 = mod.FutuSimPortfolio("CN")
+    pf6._fetch_rows = lambda: [
+        {"code": "SH.588200", "stock_name": "科创50ETF", "qty": state5["qty"],
+         "can_sell_qty": state5["qty"], "cost_price": 0.79, "nominal_price": 0.79,
+         "currency": "CNH", "position_id": "PB"},
+    ]
+    pf6._backend = _SellBackend()
+    pf6.invalidate()
+    pf6.reduce_position("PB", 300.0, 0.79)
+    if pf6._last_reduce_status != "confirmed":
+        failures.append(
+            f"份额已减，状态应为 confirmed，实为 {pf6._last_reduce_status!r}"
+        )
+    if abs(state5["qty"] - 700.0) > 1e-6:
+        failures.append(f"假后端没扣份额，用例无效：{state5['qty']}")
+
+    # ⑤d 在飞卖单：只认 SELL + 未终态；查询失败必须是 None（不是 []）
+    pf7 = mod.FutuSimPortfolio("CN")
+    pf7._query_orders = lambda: [
+        {"code": "SH.588200", "trd_side": "SELL", "order_status": "SUBMITTED"},
+        {"code": "SH.588200", "trd_side": "BUY", "order_status": "SUBMITTED"},
+        {"code": "SH.588200", "trd_side": "SELL", "order_status": "FILLED_ALL"},
+        {"code": "SZ.300750", "trd_side": "SELL", "order_status": "SUBMITTED"},
+    ]
+    inflight = pf7.in_flight_sell_orders("588200")
+    if not isinstance(inflight, list) or len(inflight) != 1:
+        failures.append(f"在飞卖单过滤错误：{inflight}")
+    elif str(inflight[0].get("trd_side")) != "SELL":
+        failures.append("在飞卖单里混进了买单")
+    pf7._query_orders = lambda: None
+    if pf7.in_flight_sell_orders("588200") is not None:
+        failures.append("在飞卖单查询失败必须返回 None，不能返回 []")
+
     # ⑥ 买入失败必须返回 None（不本地造持仓）
     #    ❗账户里**已经有**这个标的才测得出来：空仓时 _reload 本来就返回 None，
     #    失败路径与成功路径长得一样，注入怎么改都全绿（本次实跑踩到的假绿）。
@@ -363,6 +423,40 @@ def behaviour_checks() -> list:
             failures.append(f"get_summary 缺字段 {key}（引擎/账本会 KeyError 或兜底成 0）")
     if summary.get("currency") != "HKD":
         failures.append(f"HK 组合币种应为 HKD，得到 {summary.get('currency')!r}")
+
+    # ⑪ 报单成功但券商持仓尚未反映 —— 不能把旧份额当成这次买到的
+    #    实锤：2026-11-25/26 HK 00700 倒 T 每次都报「份额守恒被破坏」，
+    #    缺口恰好等于本轮数量（300/200/100）。买入腿报单是成功的，但
+    #    _reload 只判断「这个标的有持仓」，于是把成交前的 2000 份当成
+    #    买回完成，上层 fulfill_obligation 随即销掉回购义务 →
+    #    effective 凭空少 300 份。反过来同一原因还会在到账后留下
+    #    「倒T 结束后份额反而多了」的镜像告警。
+    lag = {"n": 0}
+
+    def _lagging():
+        # 前 3 次查询仍是成交前的份额（模拟撮合延迟），之后才到账
+        lag["n"] += 1
+        qty = 2300.0 if lag["n"] > 3 else 2000.0
+        return [
+            {"code": "HK.00700", "stock_name": "腾讯控股", "qty": qty,
+             "can_sell_qty": qty, "cost_price": 330.0, "nominal_price": 339.8,
+             "currency": "HKD", "position_id": "HK00700"},
+        ]
+
+    pf_lag = mod.FutuSimPortfolio("HK")
+    pf_lag._query_rows = _lagging
+    pf_lag._backend = _FakeBackend()
+    pf_lag.invalidate()
+    got_lag = pf_lag.open_position(
+        strategy_id="s", strategy_name="n", stock_code="00700",
+        stock_name="腾讯控股", price=339.8, quantity=300.0,
+    )
+    if got_lag is not None and float(getattr(got_lag, "quantity", 0)) < 2300.0:
+        failures.append(
+            "买回报单成功但份额未到账时返回了旧持仓"
+            f"（{float(getattr(got_lag, 'quantity', 0)):.0f} 份）—— "
+            "上层会据此销掉回购义务，份额守恒被误判为破坏"
+        )
 
     return failures
 

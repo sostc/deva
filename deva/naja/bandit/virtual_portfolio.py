@@ -522,6 +522,7 @@ class VirtualPortfolio:
         Returns:
             减仓后的持仓对象（已全平则为 None 的兄弟值：返回对象但 status=CLOSED）
         """
+        self._last_reduce_status = "failed"
         with self._lock:
             position = self._positions.get(position_id)
             if not position or position.status != "OPEN":
@@ -562,7 +563,18 @@ class VirtualPortfolio:
                 f"减 {qty:.2f} @{exit_price:.3f} 余 {position.quantity:.2f} 原因={reason}"
             )
             self._save_positions()
+            # 虚拟盘本地账本即时扣减，卖出即确认，不存在「在飞」
+            self._last_reduce_status = "confirmed"
             return position
+
+    @property
+    def last_reduce_status(self) -> str:
+        """最近一次 ``reduce_position`` 的结果。
+
+        虚拟盘是本地账本，减仓即时生效，只可能 confirmed / failed，
+        永远不会有券商那边才有的 pending。
+        """
+        return getattr(self, "_last_reduce_status", "failed")
 
     def close_all(self, reason: str = "FORCE") -> int:
         """平所有持仓"""

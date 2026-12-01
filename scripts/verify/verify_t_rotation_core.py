@@ -20,6 +20,7 @@
 """
 
 import ast
+import logging
 import os
 import sys
 import time
@@ -188,7 +189,19 @@ def check_reverse_t_conservation():
     # 留一半超出 target 作为可轮换额度
     base = seed_base(vp, eng, "TEST002", PREV_CLOSE, 10000.0, SESSION_OPEN, target=5000.0)
 
-    acts = run_seq(eng, "TEST002", arc_seq(), NOW, SESSION_OPEN)
+    records = []
+    logger = logging.getLogger("deva.naja.bandit.t_rotation")
+
+    class _Grab(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    grab = _Grab()
+    logger.addHandler(grab)
+    try:
+        acts = run_seq(eng, "TEST002", arc_seq(), NOW, SESSION_OPEN)
+    finally:
+        logger.removeHandler(grab)
     kinds = [a[2] for a in acts]
     assert "SELL_T" in kinds, f"高开见顶未触发倒 T: {kinds}"
     assert "CLOSE_BUY" in kinds, f"回落后未买回: {kinds}"
@@ -199,6 +212,13 @@ def check_reverse_t_conservation():
     assert abs(total - base) < 1.0, f"倒T 后份额不守恒: {base} -> {total}"
 
     rnd = [r for r in eng.list_rounds() if r.kind == "倒T"][0]
+    # ❗基准必须取在**卖出之前**。卖完再取基准，等于拿一把已经缩短的尺子量自己：
+    # 买回一眼就「多了一个 qty」（2026-11-27 588200 的 550800→567300 正是如此）。
+    assert abs(rnd.effective_before - base) < 1.0, (
+        f"倒T 基准取错了：应在卖出前取 {base:.0f}，实为 {rnd.effective_before:.0f}"
+    )
+    mirrors = [m for m in records if "份额反而多了" in m]
+    assert not mirrors, f"倒T 不应出现「份额反而多了」：{mirrors[0]}"
     expect = (rnd.first_price - rnd.second_price) * rnd.planned_qty
     assert abs(rnd.realized_edge - expect) < 1.0, "倒T 差价算错"
     assert rnd.realized_edge > 0, (
@@ -208,6 +228,187 @@ def check_reverse_t_conservation():
         f"2) 倒T 份额守恒 OK（{rnd.planned_qty:.0f} 份 @{rnd.first_price:.0f}→"
         f"@{rnd.second_price:.0f}，兑现 {rnd.realized_edge:+.2f}，{total:.0f} 份归位）"
     )
+
+
+class LaggedPortfolio:
+    """把「报单成功但份额未到账」这一拍如实复刻出来。
+
+    真实场景是富途模拟仓撮合有秒级延迟（README 里记着实测 4 秒）：报单成功
+    后，持仓查询在延迟窗口里返回的仍是**成交前**的份额。FutuSimPortfolio._reload
+    因此在份额没涨到预期前返回 ``None``（不再把旧持仓当成买成功），这里照同一个
+    契约表现。
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._pending = None
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def open_position(self, **kw):
+        self._pending = kw
+        return None          # 报单成功，但券商持仓尚未反映
+
+    def in_flight_buy_orders(self, stock_code):
+        return [{"code": stock_code}] if self._pending else []
+
+    def land(self):
+        """模拟撮合到账。"""
+        if self._pending is not None:
+            self._inner.open_position(**self._pending)
+            self._pending = None
+
+
+def check_buyback_lag_is_pending_not_break():
+    """★ 撮合延迟不得被报成「份额守恒被破坏」。
+
+    实锤：2026-11-25/26 HK 00700 倒 T 共 8 次 ERROR，缺口恰好等于本轮数量
+    （300/200/100）。根因不是份额真的少了，而是买回报单发出后份额还没在券商
+    持仓里出现，旧实现把成交前的持仓当成了买回完成，随即销掉回购义务。
+    """
+    vp, eng = make_env()
+    base = seed_base(
+        vp, eng, "TESTLAG", PREV_CLOSE, 10000.0, SESSION_OPEN, target=5000.0
+    )
+    lag = LaggedPortfolio(vp)
+    eng._portfolio = lag
+
+    records = []
+    logger = logging.getLogger("deva.naja.bandit.t_rotation")
+
+    class _Grab(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    grab = _Grab()
+    logger.addHandler(grab)
+    try:
+        seq = arc_seq()
+        for i, p in enumerate(seq):
+            eng.on_tick("TESTLAG", p, timestamp=NOW + i * 60,
+                        minutes_to_close=max(1.0, 240.0 * (1 - i / len(seq))),
+                        session_open_ts=SESSION_OPEN)
+        rounds = [r for r in eng.list_rounds() if r.kind == "倒T"]
+        assert rounds, "倒 T 未触发"
+        rnd = rounds[0]
+        assert rnd.buyback_pending, (
+            f"买回单已报出却未进入待确认（state={rnd.status}）"
+        )
+        assert eng._ledger.outstanding_qty("TESTLAG") > 0, (
+            "份额未到账就把回购义务销掉了 —— effective 会凭空少一份"
+        )
+        bad = [m for m in records if "份额守恒被破坏" in m]
+        assert not bad, f"撮合延迟被误报成份额流失：{bad[0]}"
+    finally:
+        logger.removeHandler(grab)
+
+    # 到账后再走一拍 → 确认、销义务、份额归位
+    lag.land()
+    eng.on_tick("TESTLAG", seq[-1], timestamp=NOW + (len(seq) + 1) * 60,
+                minutes_to_close=60.0, session_open_ts=SESSION_OPEN)
+    assert eng._ledger.outstanding_qty("TESTLAG") == 0, "到账后回购义务未销"
+    assert not rnd.buyback_pending, "到账后仍停留在待确认"
+    total = sum(p.quantity for p in vp.get_all_positions(status="OPEN"))
+    assert abs(total - base) < 1.0, f"到账后份额不守恒: {base} -> {total}"
+    print(f"2b) 买回延迟待确认 OK（不误报守恒，到账后 {total:.0f} 份归位）")
+
+
+class SellLaggedPortfolio:
+    """把「卖单报出去了、份额还没减」那一拍如实复刻出来。
+
+    与 :class:`LaggedPortfolio` 对称：券商对卖单也有秒级撮合延迟，延迟窗口里
+    持仓还是卖出前的量。FutuSimPortfolio 因此把 ``reduce_position`` 的三态
+    暴露成 ``last_reduce_status``：报单成功但份额没减 = ``pending``。
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._pending = None
+        self._last_reduce_status = "failed"
+        self.sell_calls = 0
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    @property
+    def last_reduce_status(self):
+        return self._last_reduce_status
+
+    def reduce_position(self, position_id, quantity, price, reason="REDUCE"):
+        self.sell_calls += 1
+        if self._pending is None:
+            # 报单成功，但份额在券商那边还没扣 —— 第一拍永远「待确认」
+            self._pending = (position_id, quantity, price, reason)
+            self._last_reduce_status = "pending"
+            return None
+        return self._inner.reduce_position(
+            position_id, quantity, price, reason=reason
+        )
+
+    def in_flight_sell_orders(self, stock_code):
+        return [{"code": stock_code}] if self._pending else []
+
+    def land(self):
+        if self._pending is not None:
+            pid, qty, price, reason = self._pending
+            self._inner.reduce_position(pid, qty, price, reason=reason)
+            self._pending = None
+
+
+def check_sell_lag_is_pending_not_obligation():
+    """★ 卖腿份额没确认时：不建义务、不重报，等份额落地。
+
+    只判断「持仓还在不在」的话，报单成功就等于卖成了 —— 于是先建一笔回购
+    义务，买回后份额凭空多出一个 qty（2026-11-27 588200 的 550800→567300）。
+    """
+    vp, eng = make_env()
+    base = seed_base(
+        vp, eng, "TESTSELLAG", PREV_CLOSE, 10000.0, SESSION_OPEN, target=5000.0
+    )
+    lag = SellLaggedPortfolio(vp)
+    eng._portfolio = lag
+
+    seq = arc_seq()
+    for i, p in enumerate(seq):
+        eng.on_tick(
+            "TESTSELLAG", p, timestamp=NOW + i * 60,
+            minutes_to_close=max(1.0, 240.0 * (1 - i / len(seq))),
+            session_open_ts=SESSION_OPEN,
+        )
+    rounds = [r for r in eng.list_rounds() if r.kind == "倒T"]
+    assert rounds, "倒 T 未触发"
+    rnd = rounds[0]
+    assert rnd.sell_pending, f"卖腿份额未确认却没进待确认（state={rnd.status}）"
+    assert lag.sell_calls == 1, f"卖腿待确认期间重复报卖 {lag.sell_calls} 次（双卖）"
+    assert eng._ledger.outstanding_qty("TESTSELLAG") == 0, (
+        "份额还没减就建了回购义务 —— 买回后份额会凭空多一个 qty"
+    )
+
+    # 撮合到账：份额真的减下去 → 才建义务
+    lag.land()
+    eng.on_tick(
+        "TESTSELLAG", seq[-1], timestamp=NOW + (len(seq) + 1) * 60,
+        minutes_to_close=60.0, session_open_ts=SESSION_OPEN,
+    )
+    assert not rnd.sell_pending, "份额已减仍停留在卖腿待确认"
+    assert eng._ledger.outstanding_qty("TESTSELLAG") > 0, "卖腿确认后没建回购义务"
+
+    # 继续下探再反弹 → 触发买回 → 份额归位
+    trough = seq[-1] * 0.985
+    path = [trough, trough * 0.997, trough * 0.994] + [
+        trough * (1 + 0.006 * k) for k in range(1, 8)
+    ]
+    for k, p in enumerate(path):
+        eng.on_tick(
+            "TESTSELLAG", p,
+            timestamp=NOW + (len(seq) + 2 + k) * 60,
+            minutes_to_close=40.0, session_open_ts=SESSION_OPEN,
+        )
+    total = sum(p.quantity for p in vp.get_all_positions(status="OPEN"))
+    assert eng._ledger.outstanding_qty("TESTSELLAG") == 0, "买回后义务未销"
+    assert abs(total - base) < 1.0, f"卖腿延迟后份额不守恒: {base} -> {total}"
+    print(f"2c) 卖腿延迟不建义务 OK（确认后才建，买回后 {total:.0f} 份归位）")
 
 
 def check_forced_buyback():
@@ -742,16 +943,27 @@ def check_static_legs_no_stop():
 
 
 def check_static_conservation_called():
-    """每一条了结路径都必须做份额守恒校验，漏一条就是静默失效。"""
+    """每一条了结路径都必须做份额守恒校验，漏一条就是静默失效。
+
+    了结的落账动作可能被抽到 ``_finish_*`` 里（正 T 卖腿份额确认后统一落账），
+    所以「调了校验」既可能在 ``_close_*`` 本体里，也可能在它委托的
+    ``_finish_*`` 里 —— 顺着委托链查一层，别让重构把守卫误判成漏做。
+    """
     blocks = _method_bodies(TR_FILE)
     closers = [n for n in blocks if n.startswith("_close_")]
     assert len(closers) >= 2, f"了结路径不足: {closers}"
     for name in closers:
         body = blocks[name] or ""
-        assert "_verify_conservation" in body, (
-            f"{name} 未调用份额守恒校验 —— 违反铁律且不会报错"
+        delegated = [
+            n for n in blocks if n.startswith("_finish_") and f"{n}(" in body
+        ]
+        hit = "_verify_conservation" in body or any(
+            "_verify_conservation" in (blocks[n] or "") for n in delegated
         )
-    print(f"23) 静态：了结路径必做守恒校验 OK（{', '.join(sorted(closers))}）")
+        assert hit, f"{name} 未调用份额守恒校验 —— 违反铁律且不会报错"
+    print(
+        f"23) 静态：了结路径必做守恒校验 OK（{', '.join(sorted(closers))}）"
+    )
 
 
 def check_static_settle_has_forced_path():
@@ -780,8 +992,13 @@ def check_static_obligation_paired_with_sell():
     assert callers, "没有人调用 open_obligation？那义务机制就成摆设了"
     for name in callers:
         body = blocks[name] or ""
+        # 卖腿份额确认后才建义务时，减仓发生在报单那一侧（_open_reverse_t
+        # 先 _reduce_symbol 再等确认），这里顺着报单方查一层。
+        via_sell_entry = name == "_open_obligation_after_sell" and (
+            "_reduce_symbol" in (blocks.get("_open_reverse_t") or "")
+        )
         assert (
-            "_reduce_symbol" in body or "reduce_position" in body
+            "_reduce_symbol" in body or "reduce_position" in body or via_sell_entry
         ), (
             f"{name} 调用了 open_obligation 却没有真实减仓，"
             f"会导致 carried_in 虚增、卖出额度被重复占用"
@@ -879,6 +1096,8 @@ def check_close_tolerance_matches_edge():
 def main():
     check_forward_t_conservation()
     check_reverse_t_conservation()
+    check_buyback_lag_is_pending_not_break()
+    check_sell_lag_is_pending_not_obligation()
     check_forced_buyback()
     check_no_double_sell()
 

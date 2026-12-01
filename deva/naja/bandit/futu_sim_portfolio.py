@@ -300,6 +300,42 @@ class FutuSimPortfolio:
             out.append(row)
         return out
 
+    @property
+    def last_reduce_status(self) -> str:
+        """最近一次 ``reduce_position`` 的结果：confirmed / pending / failed。
+
+        pending 专指「卖单已报出、券商持仓还没减」—— 上层既不能当成卖成了
+        （会凭空建回购义务），也不能当成没卖（会同槽位重报变双卖）。
+        """
+        return getattr(self, "_last_reduce_status", "failed")
+
+    def in_flight_sell_orders(
+        self, stock_code: str,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """查账户里这个标的**还没了结**的卖单。三种形状同 :meth:`in_flight_buy_orders`。
+
+        卖腿用它的唯一理由：卖单报出去、份额却没减时，必须分清
+        「单子还在飞」（等它落地）和「单子没了」（这轮放弃），
+        否则要么重复卖，要么把一张活着的挂单忘在账外。
+        """
+        code = bare_code(str(stock_code))
+        if not code:
+            return None
+        rows = self._query_orders()
+        if rows is None:
+            return None
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            if bare_code(str(row.get("code") or "")) != code:
+                continue
+            if str(row.get("trd_side") or "").strip().upper() != "SELL":
+                continue
+            status = str(row.get("order_status") or "").strip().upper()
+            if status in self.ORDER_SETTLED_STATES:
+                continue
+            out.append(row)
+        return out
+
     def _query_orders(self) -> Optional[List[Dict[str, Any]]]:
         """真的去富途拉一次当日订单行。失败返回 None（**不是** 空列表）。
 
@@ -453,6 +489,13 @@ class FutuSimPortfolio:
             p for p in self.get_all_positions(status="OPEN") if p.stock_code == want
         ]
 
+    def _positions_total(self, stock_code: str) -> float:
+        """该标的当前的**真实**持仓合计（券商口径，含缓存）。"""
+        return sum(
+            float(getattr(p, "quantity", 0.0) or 0.0)
+            for p in self.get_positions_by_stock(stock_code)
+        )
+
     # ------------------------------------------------------------------
     # 资金
     # ------------------------------------------------------------------
@@ -578,7 +621,10 @@ class FutuSimPortfolio:
             )
             return None
 
-        return self._reload(code)
+        # ❗报单前先记下真实份额：撮合有延迟，券商在延迟窗口里仍返回成交前
+        # 的持仓。买回确认必须比它多出本单数量，才算真的到账（见 _reload）。
+        expect = (self._positions_total(code) + qty) if qty > 0 else None
+        return self._reload(code, expect_min_qty=expect)
 
     def reduce_position(
         self,
@@ -596,6 +642,8 @@ class FutuSimPortfolio:
         """
         from types import SimpleNamespace
 
+        # 默认「没卖成」；只有份额确认减少后才翻成 confirmed / pending
+        self._last_reduce_status = "failed"
         target = self._index.get(str(position_id))
         if target is None:
             self.get_all_positions(status="OPEN")
@@ -628,6 +676,9 @@ class FutuSimPortfolio:
             return None
 
         backend = self._get_backend()
+        pre_total = sum(
+            float(getattr(p, "quantity", 0.0) or 0.0) for p in existing
+        ) if existing else 0.0
         signal = SimpleNamespace(stock_code=code, raw_data={"market": market})
         outcome = backend.submit(
             signal=signal,
@@ -650,16 +701,35 @@ class FutuSimPortfolio:
             "[FutuSimPortfolio] 卖出 %s %.0f 股 @ %g（%s）",
             code, qty, exit_price, reason,
         )
-        # 卖光了富途就不返回这条持仓了，那是成功不是失败
-        return self._reload(code, allow_missing=True)
+        # ❗卖腿也要按**份额**确认，不能只看「持仓还在不在」：撮合有秒级延迟，
+        # 报单成功时份额可能还是卖出前的量。只判断存不存在，上层就会把
+        # 「报了但还没卖掉」当成卖成了，接着建回购义务 → 买回后份额凭空多
+        # 出一个 qty（2026-11-27 的 550800→567300 正是这个形状）。
+        self._last_confirm_ok = False
+        pos = self._reload(code, allow_missing=True, expect_max_qty=pre_total - qty)
+        if self._last_confirm_ok:
+            self._last_reduce_status = "confirmed"
+        else:
+            # 报单已发出、份额还没减 —— 在飞或查不清，绝不能当成失败再报一次
+            self._last_reduce_status = "pending"
+        return pos
 
     def _reload(
         self, code: str, *, allow_missing: bool = False,
+        expect_min_qty: Optional[float] = None,
+        expect_max_qty: Optional[float] = None,
     ) -> Optional[FutuSimPosition]:
         """下单后重新拉持仓确认。拉不到返回 None（不本地估算）。
 
         模拟盘撮合几乎瞬间完成，但**不做确认**就等于把「下单成功」当成
         「持仓变了」。份额守恒这条铁律上不能有任何估算。
+
+        ``expect_min_qty``：买单用。券商撮合有秒级延迟（2026-10-14 实测
+        4 秒），延迟窗口内这个标的**一直有持仓**，只是份额还是成交前的。
+        只判断「有没有持仓」就会把旧份额当成这次买到的成功 —— 上层据此
+        销掉回购义务，``effective_shares`` 凭空减少，于是每次倒 T 都报
+        「份额守恒被破坏」，缺口恰好等于本轮数量。所以买单必须拿
+        **报单前份额 + 本单数量** 做下限确认。
 
         ``allow_missing``：卖出场景专用。**全部卖光**时富途不再返回这条
         持仓，那是**成功**而不是失败。不区分的话会把"清仓"误报成"没成交"。
@@ -667,8 +737,40 @@ class FutuSimPortfolio:
         for attempt in range(3):
             self.invalidate()  # 缓存里是成交前的旧份额，必须丢掉再查
             positions = self.get_positions_by_stock(code)
+            if expect_max_qty is not None:
+                # 卖腿：份额必须真的**减下去**（清仓时持仓消失，等于 0）
+                got = sum(
+                    float(getattr(p, "quantity", 0.0) or 0.0) for p in positions or []
+                )
+                if got <= expect_max_qty + 1e-6:
+                    self._last_confirm_ok = True
+                    return positions[0] if positions else None
+                if attempt < 2:
+                    time.sleep(0.4)
+                    continue
+                self._last_error = (
+                    f"{code} 已报卖单但份额未确认（持仓 {got:.0f} > "
+                    f"应减到 {expect_max_qty:.0f}）"
+                )
+                log.warning("[FutuSimPortfolio] %s", self._last_error)
+                return None
             if positions:
-                return positions[0]
+                if expect_min_qty is None:
+                    return positions[0]
+                got = sum(
+                    float(getattr(p, "quantity", 0.0) or 0.0) for p in positions
+                )
+                if got >= expect_min_qty - 1e-6:
+                    return positions[0]
+                if attempt < 2:
+                    time.sleep(0.4)
+                    continue
+                self._last_error = (
+                    f"{code} 已报单但份额未确认（持仓 {got:.0f} < "
+                    f"应到 {expect_min_qty:.0f}），不记入账本"
+                )
+                log.warning("[FutuSimPortfolio] %s", self._last_error)
+                return None
             if allow_missing:
                 return None
             if attempt < 2:

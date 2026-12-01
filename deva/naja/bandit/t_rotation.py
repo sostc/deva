@@ -182,6 +182,18 @@ class RotationRound:
     note: str = ""
     #: 做 T 开启前的约定持有份额，用于收工时校验守恒
     effective_before: float = 0.0
+    #: 倒 T 卖出腿成交后的**真实**持仓。买回是否到账只能拿它做基准 ——
+    #: 券商撮合有秒级延迟，报单成功后持仓仍是这个数（见 _buyback_landed）。
+    shares_after_sell: float = 0.0
+    #: 买回单已经报出去、但份额还没在券商持仓里出现。
+    #: ❗同一轮再用同一个幂等槽位重报会被静默挡掉，所以只能等确认，不能重发。
+    buyback_pending: bool = False
+    #: 卖出单已经报出去、但份额还没在券商持仓里减少（卖腿待确认）。
+    #: 此时**不能**建回购义务、更不能重报 —— 用这一轮占住标的，等份额落地。
+    sell_pending: bool = False
+    #: 卖腿报单前的券商真实持仓。卖腿确认只能拿它减去当前持仓来判断减少了多少，
+    #: 因为 ``effective_shares`` 把未履行义务算在内，卖出前后一样高。
+    shares_before_sell: float = 0.0
     #: 持有期间的极值：正 T 记最高（判断回撤），倒 T 记最低（判断反弹）
     peak_price: float = 0.0
     trough_price: float = 0.0
@@ -218,6 +230,10 @@ class RotationRound:
             "forced": self.forced,
             "note": self.note,
             "effective_before": self.effective_before,
+            "shares_after_sell": self.shares_after_sell,
+            "buyback_pending": self.buyback_pending,
+            "sell_pending": self.sell_pending,
+            "shares_before_sell": self.shares_before_sell,
             "peak_price": self.peak_price,
             "trough_price": self.trough_price,
             "first_vwap": self.first_vwap,
@@ -449,6 +465,16 @@ class TRotationEngine:
         # ① 先收拾未了结的旧摊子 —— 了结永远优先于开新仓
         open_round = self._open_round(stock_code)
         if open_round is not None:
+            if open_round.sell_pending:
+                self._confirm_sell(open_round, now, minutes_to_close, session_open)
+                diag["round"] = open_round.to_dict()
+                if open_round.sell_pending:
+                    diag["reason"] = "卖腿已报单，等待份额确认（不重报、不建义务）"
+                    return diag
+                if not open_round.is_open:
+                    diag["reason"] = open_round.note
+                    return diag
+                # 卖腿刚确认、义务已建：本拍继续走正常的了结流程
             done, why = self._try_close_round(
                 open_round, snapshot, minutes_to_close, now, session_open
             )
@@ -788,11 +814,46 @@ class TRotationEngine:
             return False, why, None
 
         # 轮次号先定下来：卖腿是本轮第一笔，晚了就没幂等标签（见 _set_leg_tag）
+        # ❗基准必须在**卖出之前**取：effective = 真实持仓 + 未履行义务，
+        # 卖完再取会把本轮卖出的份额从基准里扣掉，守恒校验就成了
+        # 「拿一把已经缩短的尺子量自己」—— 缺口恰好等于本轮数量。
+        before = self._ledger.effective_shares(
+            code, self._portfolio, now=now, session_open_ts=session_open
+        )
+        shares_before_sell = self._ledger.current_shares(code, self._portfolio)
         rid = f"tr_{uuid.uuid4().hex[:10]}"
         self._set_leg_tag(rid)
-        sold = self._reduce_symbol(code, qty, snapshot.last, now, session_open)
-        if sold <= 0:
-            return False, f"实际减仓失败（可卖份额不足）", None
+        sold, pending = self._reduce_symbol(
+            code, qty, snapshot.last, now, session_open
+        )
+        if sold <= 0 and pending <= 0:
+            return False, "实际减仓失败（可卖份额不足）", None
+        if pending > 0:
+            # 卖腿三态之二：报单已发出、份额还没减。绝不建义务、绝不重报，
+            # 用一轮「待确认」占住这个标的，等份额真正落地再建义务。
+            rnd = RotationRound(
+                round_id=rid,
+                stock_code=code,
+                kind=KIND_REVERSE,
+                planned_qty=sold + pending,
+                first_price=snapshot.last,
+                first_time=now,
+                effective_before=before,
+                shares_before_sell=shares_before_sell,
+                sell_pending=True,
+                first_vwap=snapshot.vwap,
+                note=f"卖腿待确认 dev={snapshot.dev_vwap:+.2f}%",
+            )
+            with self._lock:
+                self._rounds[rnd.round_id] = rnd
+            log.warning(
+                f"[TRotation] ⏳ 倒T 卖腿已报单，等待份额确认 "
+                f"{ctx.name or code}({code}) {sold + pending:.0f} 份 "
+                f"@{snapshot.last:.3f}（已确认 {sold:.0f}；确认后才建回购义务）"
+            )
+            return True, "卖腿已报单，等待份额确认", rnd
+        # 卖腿成交后券商那边的真实持仓：买回是否到账只能拿它 + 本轮数量做基准
+        shares_after_sell = self._ledger.current_shares(code, self._portfolio)
 
         deadline = None
         if minutes_to_close is not None:
@@ -800,9 +861,6 @@ class TRotationEngine:
                 1.0, minutes_to_close - cfg.force_close_minutes
             ) * 60.0
 
-        before = self._ledger.effective_shares(
-            code, self._portfolio, now=now, session_open_ts=session_open
-        )
         ob = self._ledger.open_obligation(
             code, sold, snapshot.last, deadline=deadline, now=now,
             session_open_ts=session_open, note=f"倒T高抛 dev={snapshot.dev_vwap:.2f}%",
@@ -817,6 +875,7 @@ class TRotationEngine:
             first_time=now,
             obligation_id=ob.obligation_id,
             effective_before=before,
+            shares_after_sell=shares_after_sell,
             first_vwap=snapshot.vwap,
             note=f"高抛 dev={snapshot.dev_vwap:+.2f}%",
         )
@@ -932,34 +991,74 @@ class TRotationEngine:
         if qty <= 0:
             return False, "暂无昨日可卖份额，正T无法在今天了结"
         self._set_leg_tag(rnd.round_id)
-        sold = self._reduce_symbol(code, qty, snapshot.last, now, session_open)
-        if sold <= 0:
+        shares_before = self._ledger.current_shares(code, self._portfolio)
+        sold, pending = self._reduce_symbol(code, qty, snapshot.last, now, session_open)
+        if sold <= 0 and pending <= 0:
             return False, "减仓失败"
+        if pending > 0:
+            # 卖腿三态之二：报了单但份额没减。绝不能重报（同槽位会被静默挡掉，
+            # 换个槽位就是双卖），把轮次标成待确认，等份额落地再了结。
+            rnd.sell_pending = True
+            rnd.shares_before_sell = shares_before
+            rnd.second_price = snapshot.last
+            rnd.note = "正T卖腿待确认"
+            log.warning(
+                f"[TRotation] ⏳ 正T 卖腿已报单，等待份额扣减 {code} "
+                f"{pending:.0f} 份 @{snapshot.last:.3f}（同轮不可重报）"
+            )
+            return False, "正T卖腿已报单，等待份额确认"
 
-        buy_cost = rnd.first_price * sold
-        sell_gain = snapshot.last * sold
-        rnd.second_price = snapshot.last
+        self._finish_forward_sell(
+            rnd, now, session_open, sold, price=snapshot.last
+        )
+        return True, f"正T了结，兑现 {rnd.realized_edge:+.2f}"
+
+    def _finish_forward_sell(
+        self, rnd, now: float, session_open: Optional[float], sold: float,
+        price: float = 0.0,
+    ) -> None:
+        """正 T 卖腿份额确认后落账。
+
+        ``price``：本次卖出成交价。确认路径（卖腿报单后等份额）没有当下价格，
+        用报单时记在 ``second_price`` 的价，所以留空时回退到它。
+        """
+        price = price or rnd.second_price
+        rnd.second_price = price
         rnd.second_time = now
-        rnd.realized_edge = sell_gain - buy_cost
+        rnd.realized_edge = (price - rnd.first_price) * sold
         rnd.status = ROUND_CLOSED if sold >= rnd.planned_qty - 1e-9 else ROUND_CARRIED
+        rnd.sell_pending = False
+        code = rnd.stock_code
         ctx = self._ctx.get(code)
         log.info(
             f"[TRotation] ✅ 正T 了结 {getattr(ctx, 'name', code) or code}({code}) "
-            f"{sold:.0f} 份 @{snapshot.last:.3f}，"
-            f"兑现差价 {rnd.realized_edge:+.2f}（{(snapshot.last - rnd.first_price) / rnd.first_price * 100:+.2f}%）"
+            f"{sold:.0f} 份 @{price:.3f}，"
+            f"兑现差价 {rnd.realized_edge:+.2f}（{(price - rnd.first_price) / rnd.first_price * 100:+.2f}%）"
         )
         self._verify_conservation(rnd, now, session_open)
-        self._observe_edge(rnd, snapshot.vwap)
-        return True, f"正T了结，兑现 {rnd.realized_edge:+.2f}"
+        self._observe_edge(rnd, rnd.first_vwap)
 
     def _close_reverse_t(
         self, rnd, ob, snapshot, now, forced: bool
     ) -> Tuple[bool, str]:
-        """倒 T 买回。这是「保证长期持有」的兑现点 —— 再贵也要买回来。"""
+        """倒 T 买回。这是「保证长期持有」的兑现点 —— 再贵也要买回来。
+
+        ❗买回的完成口径是「券商持仓里真的多出这一笔」，不是「报单接口返回成功」。
+        券商撮合有秒级延迟（实测 4 秒），延迟窗口里 open_position 会诚实返回
+        ``None``（见 FutuSimPortfolio._reload），但**买单其实已经报出去了** ——
+        同一轮再用同一个幂等槽位重报会被静默挡掉。所以这里必须分三态处置：
+
+        * 已报出、份额未到账 → 挂 ``buyback_pending``，只等确认，绝不重报；
+        * 确认查询失败 → 同样挂 pending（不能把「不知道」当「没报出去」）；
+        * 确认没报出去 → 维持原来的响亮失败，交给人工。
+        """
         code = rnd.stock_code
         ctx = self._ctx.get(code)
         cfg = self._config_for(code)
-        qty = ob.quantity
+        qty = rnd.planned_qty or ob.quantity
+
+        if rnd.buyback_pending:
+            return self._confirm_buyback(rnd, ob, now, forced)
 
         self._set_leg_tag(rnd.round_id)
         pos = self._portfolio.open_position(
@@ -975,6 +1074,19 @@ class TRotationEngine:
             bypass_limits=True,
         )
         if pos is None:
+            inflight = self._inflight_buy_orders(code)
+            if inflight is None or inflight:
+                # 报单已在飞（或查不清）—— 买回单已经发出去了，只能等份额到账。
+                rnd.buyback_pending = True
+                rnd.second_price = snapshot.last
+                rnd.second_time = now
+                log.warning(
+                    f"[TRotation] ⏳ 买回已报单，等待份额到账 {code} "
+                    f"{qty:.0f} 份 @{snapshot.last:.3f}"
+                    f"（在飞={len(inflight) if inflight else '未知'}；"
+                    f"同轮不可重报，只做确认）"
+                )
+                return False, "买回已报单，等待份额到账"
             log.error(
                 f"[TRotation] 🚨🚨 买回失败！{code} {qty:.0f} 份仍悬空，"
                 f"必须人工介入确保份额回归"
@@ -997,6 +1109,178 @@ class TRotationEngine:
         self._verify_conservation(rnd, now, None)
         self._observe_edge(rnd, snapshot.vwap)
         return True, f"倒T买回，兑现 {rnd.realized_edge:+.2f}"
+
+    def _confirm_buyback(self, rnd, ob, now, forced: bool) -> Tuple[bool, str]:
+        """买回单已报出：只做份额确认，不再下单。
+
+        确认口径 = 券商真实持仓「卖腿成交后的份额 + 本轮数量」。
+        拿 ``effective_shares`` 判不了 —— 它把未履行的回购义务算在内，
+        报单前报单后都一样高。
+        """
+        code = rnd.stock_code
+        ctx = self._ctx.get(code)
+        qty = rnd.planned_qty or ob.quantity
+        if not self._buyback_landed(rnd):
+            if ob.is_overdue(now):
+                log.error(
+                    f"[TRotation] 🚨 买回已报单但份额始终未到账 {code} "
+                    f"{qty:.0f} 份（轮次 {rnd.round_id}），回购义务仍挂着，"
+                    f"必须人工核对券商持仓"
+                )
+            return False, "买回已报单，等待份额到账（不再重复下单）"
+
+        price = rnd.second_price or 0.0
+        self._ledger.fulfill_obligation(ob.obligation_id, price, now=now)
+        rnd.realized_edge = (rnd.first_price - price) * qty
+        rnd.status = ROUND_FORCED if forced else ROUND_CLOSED
+        rnd.forced = forced
+        rnd.buyback_pending = False
+        log.info(
+            f"[TRotation] ✅ 倒T 买回到账 {getattr(ctx, 'name', code) or code}({code}) "
+            f"{qty:.0f} 份 @{price:.3f}（卖出 @{rnd.first_price:.3f}），"
+            f"兑现差价 {rnd.realized_edge:+.2f}"
+        )
+        self._verify_conservation(rnd, now, None)
+        self._observe_edge(rnd, 0.0)
+        return True, f"倒T买回到账，兑现 {rnd.realized_edge:+.2f}"
+
+    def _buyback_landed(self, rnd: RotationRound) -> bool:
+        """券商持仓里是否真的多出了这一轮的买回份额。"""
+        cur = self._ledger.current_shares(rnd.stock_code, self._portfolio)
+        tol = max(1.0, abs(rnd.planned_qty) * 1e-6)
+        return cur >= rnd.shares_after_sell + rnd.planned_qty - tol
+
+    #: 卖腿报单后等份额确认的宽限期。券商撮合是秒级的（实测 4 秒），
+    #: 给到一个轮询周期以上；到期后不看秒数，只按「在飞卖单还在不在」定性。
+    SELL_CONFIRM_GRACE_SECONDS = 60.0
+
+    def _inflight_sell_orders(self, code: str):
+        """券商那边这个标的还没了结的卖单。三形状同 :meth:`_inflight_buy_orders`。"""
+        fn = getattr(self._portfolio, "in_flight_sell_orders", None)
+        if not callable(fn):
+            return []
+        try:
+            return fn(code)
+        except Exception as e:  # noqa: BLE001 - 查不清必须当成「不知道」
+            log.warning("[TRotation] 查在飞卖单失败 %s: %s", code, e)
+            return None
+
+    def _confirm_sell(
+        self,
+        rnd: RotationRound,
+        now: float,
+        minutes_to_close: Optional[float],
+        session_open: Optional[float],
+    ) -> bool:
+        """卖腿报单后确认份额到底减没减。返回 True 表示轮次已有结论。
+
+        判据只有一条：``报单前份额 - 当前份额``。绝不能拿
+        ``effective_shares`` 判 —— 它把本轮即将建立的义务算在内，
+        卖出前后一样高。
+        """
+        code = rnd.stock_code
+        cur = self._ledger.current_shares(code, self._portfolio)
+        need = rnd.planned_qty
+        tol = max(1.0, abs(need) * 1e-6)
+        dropped = rnd.shares_before_sell - cur
+        waited = now - rnd.first_time
+
+        if dropped >= need - tol:
+            if rnd.kind == KIND_REVERSE:
+                self._open_obligation_after_sell(
+                    rnd, cur, now, minutes_to_close, session_open, need
+                )
+            else:
+                self._finish_forward_sell(rnd, now, session_open, need)
+            return True
+
+        inflight = self._inflight_sell_orders(code)
+        if inflight is None or inflight:
+            # 还在飞（或查不清）—— 只能等，重报就是双卖
+            if waited >= self.SELL_CONFIRM_GRACE_SECONDS:
+                log.warning(
+                    f"[TRotation] ⏳ 卖腿长时间未确认 {code} {need:.0f} 份"
+                    f"（已等 {waited:.0f}s，在飞={len(inflight) if inflight else '未知'}），"
+                    f"撤不掉也重报不了，继续等份额落地"
+                )
+            return False
+
+        # 确认没有在飞卖单了：份额要么已部分成交，要么这单作废
+        if dropped > tol:
+            log.warning(
+                f"[TRotation] 卖腿部分成交 {code}：计划 {need:.0f} 份，"
+                f"实际减少 {dropped:.0f} 份，按实际量建义务（余量不再卖）"
+            )
+            if rnd.kind == KIND_REVERSE:
+                self._open_obligation_after_sell(
+                    rnd, cur, now, minutes_to_close, session_open, dropped
+                )
+            else:
+                self._finish_forward_sell(rnd, now, session_open, dropped)
+            return True
+
+        if waited >= self.SELL_CONFIRM_GRACE_SECONDS:
+            if rnd.kind == KIND_FORWARD:
+                # 正T 卖腿没成，份额一点没动 —— 回到持有状态，等下次机会
+                rnd.sell_pending = False
+                rnd.note = "卖腿未成交，恢复持有"
+                log.warning(
+                    f"[TRotation] 正T 卖腿未成交 {code} {need:.0f} 份，"
+                    f"已确认无在飞卖单，恢复持有继续等"
+                )
+                return True
+            rnd.status = ROUND_CLOSED
+            rnd.realized_edge = 0.0
+            rnd.note = "卖腿未成交，放弃本轮（无义务、未动份额）"
+            log.error(
+                f"[TRotation] 🚨 倒T 卖腿未成交 {code} {need:.0f} 份，"
+                f"已确认无在飞卖单，本轮放弃。若券商此后仍撮合了这张单，"
+                f"份额会凭空少掉 —— 请核对持仓。"
+            )
+            return True
+        return False
+
+    def _open_obligation_after_sell(
+        self,
+        rnd: RotationRound,
+        cur_shares: float,
+        now: float,
+        minutes_to_close: Optional[float],
+        session_open: Optional[float],
+        sold: float,
+    ) -> None:
+        """卖腿份额确认后建回购义务 —— 义务只能建立在**已确认卖出**之上。"""
+        cfg = self._config_for(rnd.stock_code)
+        deadline = None
+        if minutes_to_close is not None:
+            deadline = now + max(1.0, minutes_to_close - cfg.force_close_minutes) * 60.0
+        ob = self._ledger.open_obligation(
+            rnd.stock_code, sold, rnd.first_price, deadline=deadline, now=now,
+            session_open_ts=session_open, note=f"倒T高抛 {rnd.note}",
+        )
+        rnd.obligation_id = ob.obligation_id
+        rnd.planned_qty = sold
+        rnd.shares_after_sell = cur_shares
+        rnd.sell_pending = False
+        log.info(
+            f"[TRotation] ✅ 卖腿份额确认 {rnd.stock_code} {sold:.0f} 份 "
+            f"@{rnd.first_price:.3f}，已建回购义务 {ob.obligation_id}"
+        )
+
+    def _inflight_buy_orders(self, code: str):
+        """券商那边这个标的还没了结的买单。
+
+        ``[]`` = 确认没有（没报出去）；``None`` = 查询失败（不知道）；
+        非空 = 确认在飞。虚拟盘没有这个概念，返回 ``[]``（等同旧行为）。
+        """
+        fn = getattr(self._portfolio, "in_flight_buy_orders", None)
+        if not callable(fn):
+            return []
+        try:
+            return fn(code)
+        except Exception as e:  # noqa: BLE001 - 查不清必须当成「不知道」
+            log.warning("[TRotation] 查在飞买单失败 %s: %s", code, e)
+            return None
 
     # ------------------------------------------------------------------
     # 方案 B：成交后价差复核（纯观测，不参与任何判定）
@@ -1060,11 +1344,18 @@ class TRotationEngine:
     def _reduce_symbol(
         self, stock_code: str, qty: float, exit_price: float,
         now: float, session_open: Optional[float],
-    ) -> float:
+    ) -> Tuple[float, float]:
         """从「昨夜传承下来」的持仓里按数量比例减仓。
 
         比例分摊保证剩余份额的加权平均成本不变 —— 与 A 股卖出采用
         **加权平均成本法**（不指定批次）的实际行为一致。
+
+        Returns:
+            (已确认卖出的份额, 已报单但份额未确认的份额)。
+
+        三态与买腿完全对称：确认卖出 / 报了没确认 / 报都没报出。
+        中间那一档最危险 —— 当成失败会重复卖，当成成功会凭空多出一个 qty
+        的回购义务，所以必须单独交出去，由调用方占位等待。
         """
         session_open = self._ledger.resolve_session_open(now, session_open)
         candidates = [
@@ -1075,10 +1366,11 @@ class TRotationEngine:
         ]
         avail = sum(float(p.quantity) for p in candidates)
         if avail <= 0 or qty <= 0:
-            return 0.0
+            return 0.0, 0.0
 
         take_total = min(qty, avail)
         sold = 0.0
+        pending = 0.0
         for p in candidates:
             share = (float(p.quantity) / avail) if avail > 0 else 0.0
             take = take_total * share
@@ -1087,8 +1379,21 @@ class TRotationEngine:
             self._portfolio.reduce_position(
                 p.position_id, take, exit_price, reason="T_ROTATION"
             )
-            sold += take
-        return sold
+            status = getattr(self._portfolio, "last_reduce_status", "")
+            if status == "confirmed":
+                sold += take
+            elif status == "pending":
+                pending += take
+                log.warning(
+                    f"[TRotation] ⏳ 卖出已报单，等待份额扣减 {stock_code} "
+                    f"{take:.0f} 份 @{exit_price:.3f}（同轮不可重报）"
+                )
+            else:
+                log.error(
+                    f"[TRotation] 卖出未成交 {stock_code} {take:.0f} 份 "
+                    f"@{exit_price:.3f}（报单被拒或查不到，本轮不建义务）"
+                )
+        return sold, pending
 
     # ------------------------------------------------------------------
     # ★ 份额守恒校验
@@ -1154,6 +1459,33 @@ class TRotationEngine:
             snapshot = tracker.update(price, timestamp=now)
 
         cfg = self._config_for(stock_code)
+        # 卖腿待确认的轮次：收盘前必须先定性，不能带着「不知道卖没卖掉」过夜
+        stale = [
+            r
+            for r in self._rounds.values()
+            if r.stock_code == stock_code and r.is_open and r.sell_pending
+        ]
+        for rnd in stale:
+            self._confirm_sell(rnd, now, 0.0, session_open_ts)
+            if rnd.sell_pending:
+                if rnd.kind == KIND_FORWARD:
+                    # 正 T 卖腿没成，份额没动，直接恢复持有（本来就只差卖出这腿）
+                    rnd.sell_pending = False
+                    rnd.note = "收盘卖腿未确认，恢复持有"
+                    report["messages"].append(
+                        f"{stock_code} 正T卖腿未确认（{rnd.planned_qty:.0f} 份），恢复持有"
+                    )
+                    continue
+                rnd.status = ROUND_CLOSED
+                rnd.note = "收盘仍未确认卖腿，放弃本轮"
+                log.error(
+                    f"[TRotation] 🚨 收盘结算：{stock_code} 卖腿始终未确认"
+                    f"（{rnd.planned_qty:.0f} 份），本轮放弃。份额若在盘后成交会凭空少掉，"
+                    f"请核对券商持仓。"
+                )
+                report["messages"].append(
+                    f"{stock_code} 卖腿未确认（{rnd.planned_qty:.0f} 份），已放弃"
+                )
         for ob in list(self._ledger.outstanding(stock_code)):
             rnd = self._round_for_obligation(ob.obligation_id)
             self._set_leg_tag(rnd.round_id if rnd else None)
@@ -1169,6 +1501,22 @@ class TRotationEngine:
                 bypass_limits=True,
             )
             if pos is None:
+                inflight = self._inflight_buy_orders(stock_code)
+                if inflight is None or inflight:
+                    # 报单已出去、份额还没到账。同轮不可重报，只能等确认；
+                    # 义务保持 OPEN，effective 仍然算它，份额守恒不受影响。
+                    if rnd is not None:
+                        rnd.buyback_pending = True
+                        rnd.second_price = price
+                        rnd.second_time = now
+                    report["messages"].append(
+                        f"⏳ {stock_code} 强制买回已报单，等待份额到账"
+                    )
+                    log.warning(
+                        f"[TRotation] ⏳ 收盘强制买回已报单，等待份额到账: "
+                        f"{stock_code} {ob.quantity:.0f} 份"
+                    )
+                    continue
                 report["messages"].append(
                     f"🚨 {stock_code} 强制买回失败，"
                     f"{ob.quantity:.0f} 份仍悬空！"
@@ -1191,6 +1539,7 @@ class TRotationEngine:
                 rnd.second_time = now
                 rnd.status = ROUND_FORCED
                 rnd.forced = True
+                rnd.buyback_pending = False
                 rnd.realized_edge = edge
                 self._verify_conservation(rnd, now, session_open_ts)
                 # 收工强平也是完整的配对轮次，一并纳入观测（无行情 VWAP，记 0）
